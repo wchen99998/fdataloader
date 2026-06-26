@@ -1,0 +1,9 @@
+.cache/
+.gcloud-sa/
+.venv/
+target/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.so

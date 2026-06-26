@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fdataloader"
+version = "0.1.0"
+description = "Rust-backed HDF5 data loading helpers for PyTorch spectra training"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2"]
+gcs = ["google-cloud-storage>=2"]
+sharding = []
+dev = ["pytest>=8", "maturin>=1.8", "h5py>=3.10", "torch>=2"]
+
+[project.scripts]
+fdataloader-shard-hdf5 = "fdataloader.sharding:main"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "fdataloader._native"
+python-source = "."

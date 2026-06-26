@@ -1,0 +1,18 @@
+[package]
+name = "fdataloader"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fdataloader_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+hdf5 = "0.8"
+ndarray = { version = "0.15", features = ["rayon"] }
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["abi3-py310"] }
+rand = "0.8"
+rayon = "1.10"
+serde_json = "1"
+thiserror = "2"
