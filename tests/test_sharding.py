@@ -5,6 +5,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from fdataloader import _native
 from fdataloader import MassiveHdf5ShardDataset, build_dataloader, shard_hdf5_stratified
 
 
@@ -91,9 +92,43 @@ def test_sharded_dataset_reads_global_indices_across_files(tmp_path: Path) -> No
 
     assert len(dataset) == 30
     assert dataset.sampler_segments() == [(0, 15, 10), (15, 15, 10)]
-    np.testing.assert_allclose(batch.spectra.numpy(), expected_spectra[indices])
-    np.testing.assert_allclose(batch.precursor_mz_raw.numpy(), expected_precursor[indices])
+    np.testing.assert_allclose(batch.spectra, expected_spectra[indices])
+    np.testing.assert_allclose(batch.precursor_mz_raw, expected_precursor[indices])
     assert batch.indices == indices
+
+
+def test_native_shard_reader_stitches_global_indices_in_rust(tmp_path: Path) -> None:
+    source_path = tmp_path / "source.hdf5"
+    _write_source(source_path)
+    shard_hdf5_stratified(
+        source_path,
+        tmp_path / "shards",
+        samples_per_shard=15,
+        num_shards=2,
+        stratum_upper_edges=[300.0, 600.0],
+        block_rows=23,
+        seed=456,
+        compression="none",
+    )
+
+    shard_paths = sorted((tmp_path / "shards").glob("shard_*.hdf5"))
+    expected_spectra = []
+    expected_precursor = []
+    for shard_path in shard_paths:
+        with h5py.File(shard_path, "r") as h5:
+            expected_spectra.append(h5["spectrum"][:].astype(np.float32))
+            expected_precursor.append(h5["precursor_mz"][:].astype(np.float32))
+    expected_spectra = np.concatenate(expected_spectra, axis=0)
+    expected_precursor = np.concatenate(expected_precursor, axis=0)
+
+    reader = _native.Hdf5SpectraShardReader([str(path) for path in shard_paths])
+    indices = [29, 0, 15, 14, 16]
+    spectra, precursor = reader.read_batch(indices)
+
+    assert len(reader) == 30
+    assert reader.sampler_segments() == [(0, 15, 10), (15, 15, 10)]
+    np.testing.assert_allclose(spectra, expected_spectra[indices])
+    np.testing.assert_allclose(precursor, expected_precursor[indices])
 
 
 def test_build_dataloader_accepts_shard_manifest(tmp_path: Path) -> None:
@@ -124,7 +159,6 @@ def test_build_dataloader_accepts_shard_manifest(tmp_path: Path) -> None:
     )
     batch = next(iter(loader))
 
-    assert batch["peak_mz"].shape == (6, 8)
-    assert batch["peak_intensity"].shape == (6, 8)
-    assert batch["peak_valid_mask"].shape == (6, 8)
-    assert batch["precursor_mz"].shape == (6,)
+    assert isinstance(batch["spectra"], np.ndarray)
+    assert batch["spectra"].shape == (6, 2, 8)
+    assert batch["precursor_mz_raw"].shape == (6,)

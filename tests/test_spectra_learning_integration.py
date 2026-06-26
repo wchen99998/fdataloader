@@ -4,6 +4,7 @@ import sys
 import importlib
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from fdataloader import build_spectra_learning_dataloader
@@ -49,6 +50,7 @@ def test_spectra_learning_gems_collator_accepts_hdf5_loader() -> None:
     )
     batch = next(iter(loader))
 
+    assert isinstance(batch["peak_mz"], np.ndarray)
     assert batch["peak_mz"].shape == (16, config.num_peaks)
     assert batch["peak_intensity"].shape == (16, config.num_peaks)
     assert batch["peak_valid_mask"].shape == (16, config.num_peaks)

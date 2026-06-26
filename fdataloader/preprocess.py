@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
+
+from .batch import RawSpectraBatch
 
 
 PEAK_MZ_MIN = 20.0
@@ -16,22 +19,6 @@ def _torch():
     except ImportError as exc:
         raise RuntimeError("PyTorch is required for preprocessing/collation") from exc
     return torch
-
-
-@dataclass(frozen=True)
-class RawSpectraBatch:
-    spectra: Any
-    precursor_mz_raw: Any
-    indices: list[int] | None = None
-
-    def as_dict(self) -> dict[str, Any]:
-        out = {
-            "spectra": self.spectra,
-            "precursor_mz_raw": self.precursor_mz_raw,
-        }
-        if self.indices is not None:
-            out["indices"] = self.indices
-        return out
 
 
 def preprocess_spectra_batch(
@@ -139,11 +126,19 @@ class SpectraPreprocessor:
             spectra = samples["spectra"]
             precursor = samples["precursor_mz_raw"]
         else:
-            spectra = torch.stack([sample["spectra"] for sample in samples], dim=0)
-            precursor = torch.stack(
-                [sample["precursor_mz_raw"] for sample in samples],
-                dim=0,
-            )
+            first_spectra = samples[0]["spectra"]
+            if isinstance(first_spectra, np.ndarray):
+                spectra = np.stack([sample["spectra"] for sample in samples], axis=0)
+                precursor = np.asarray(
+                    [sample["precursor_mz_raw"] for sample in samples],
+                    dtype=np.float32,
+                )
+            else:
+                spectra = torch.stack([sample["spectra"] for sample in samples], dim=0)
+                precursor = torch.stack(
+                    [sample["precursor_mz_raw"] for sample in samples],
+                    dim=0,
+                )
 
         batch = preprocess_spectra_batch(
             spectra,
@@ -158,4 +153,3 @@ class SpectraPreprocessor:
         if self.extra_transform is not None:
             batch = self.extra_transform(batch)
         return batch
-

@@ -1,11 +1,14 @@
 # fdataloader
 
-Rust-backed HDF5 loading helpers for PyTorch spectra training.
+Rust-backed HDF5 loading helpers for spectra training.
 
 The package is built around a layered design:
 
 - Rust reads raw HDF5 rows and batches without loading the full file.
-- Python owns flexible preprocessing and PyTorch `DataLoader` integration.
+- Rust owns raw HDF5 batch reads, including cross-shard stitching.
+- Python owns path resolution, sampling, and PyTorch `DataLoader`-compatible
+  integration. Raw data stays as NumPy; callers convert to framework tensors
+  themselves.
 - Optional local caching can materialize a `gs://` object as one unchanged HDF5 file; it does not shard or preprocess the data.
 - A native Rust streaming sharder can build fixed-size stratified HDF5 shard
   sets from a larger MassIVE-style HDF5 without loading the source into memory.
@@ -22,10 +25,13 @@ In this checkout, the extension can also be built manually:
 cargo build --release --features pyo3/extension-module
 ```
 
-## Usage
+## Raw Usage
+
+Raw batches are always NumPy arrays. Convert them to Torch, JAX, or another
+array type in your training code.
 
 ```python
-from fdataloader import MassiveHdf5Dataset, SpectraPreprocessor, build_dataloader
+from fdataloader import MassiveHdf5Dataset
 
 dataset = MassiveHdf5Dataset(
     "gs://metal-repeater-411410-spectra-checkpoints/test_data_massive/MSV000078556.hdf5",
@@ -33,21 +39,46 @@ dataset = MassiveHdf5Dataset(
     service_account_json="/home/wuhao/spectra-learning/spectra-checkpoints-sa.json",
 )
 
+batch = dataset.read_raw_batch([10, 2, 3])
+assert batch.spectra.shape == (3, 2, 128)
+assert batch.precursor_mz_raw.shape == (3,)
+```
+
+Use `build_dataloader` for chunk-aware batched reads. Its default collator
+returns raw data keys: `spectra`, `precursor_mz_raw`, and `indices`.
+
+```python
+from fdataloader import MassiveHdf5Dataset, build_dataloader
+
+dataset = MassiveHdf5Dataset("/path/to/file.hdf5")
 loader = build_dataloader(
     dataset,
     batch_size=256,
     num_workers=8,
-    collate_fn=SpectraPreprocessor(num_peaks=128),
     pin_memory=True,
 )
+batch = next(iter(loader))
 ```
 
-For existing collators that expect a list of per-sample dictionaries, construct the
-dataset with `batched_output=False`. The dataset still performs one batched Rust
-HDF5 read for `__getitems__`, then returns sample views to the collator.
+For existing collators that expect a list of per-sample dictionaries, construct
+the dataset with `batched_output=False`. The dataset still performs one batched
+Rust HDF5 read for `__getitems__`, then returns sample views to the collator.
 
 ```python
 dataset = MassiveHdf5Dataset("/path/to/file.hdf5", batched_output=False)
+```
+
+The optional `SpectraPreprocessor` remains available as a simple spectra collator
+when you explicitly want fdataloader to produce normalized peak tensors:
+
+```python
+from fdataloader import SpectraPreprocessor
+
+loader = build_dataloader(
+    MassiveHdf5Dataset("/path/to/file.hdf5"),
+    batch_size=256,
+    collate_fn=SpectraPreprocessor(num_peaks=128),
+)
 ```
 
 ## Stratified Sharding
@@ -108,7 +139,8 @@ HDF5 shard boundary.
 For the current `spectra_learning.data.gems.collate.GemsBatchCollator` path, use
 the adapter. It reads the existing config values, computes the per-rank batch
 size, uses the chunk-aware distributed sampler, and returns the same batch keys as
-the native GeMS shard loader.
+the native GeMS shard loader. The adapter returns NumPy GeMS batches; convert
+them to Torch or JAX arrays in the training code.
 
 ```python
 from fdataloader import build_spectra_learning_dataloader

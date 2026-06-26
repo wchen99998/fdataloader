@@ -12,6 +12,29 @@ from fdataloader import _native
 FIXTURE = Path(".cache/data/MSV000078556.hdf5")
 
 
+def _write_source(path: Path, rows: int = 8) -> tuple[np.ndarray, np.ndarray]:
+    spectra = np.arange(rows * 2 * 4, dtype=np.float64).reshape(rows, 2, 4)
+    precursor = np.linspace(100.0, 900.0, rows, dtype=np.float32)
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("spectrum", data=spectra, chunks=(4, 1, 4))
+        h5.create_dataset("precursor_mz", data=precursor, chunks=(4,))
+    return spectra.astype(np.float32), precursor
+
+
+def test_dataset_defaults_to_numpy_raw_batches(tmp_path: Path) -> None:
+    source_path = tmp_path / "source.hdf5"
+    spectra, precursor = _write_source(source_path)
+
+    dataset = MassiveHdf5Dataset(source_path)
+    batch = dataset.read_raw_batch([3, 1, 4])
+
+    assert isinstance(batch.spectra, np.ndarray)
+    assert isinstance(batch.precursor_mz_raw, np.ndarray)
+    np.testing.assert_allclose(batch.spectra, spectra[[3, 1, 4]])
+    np.testing.assert_allclose(batch.precursor_mz_raw, precursor[[3, 1, 4]])
+    assert batch.indices == [3, 1, 4]
+
+
 def test_native_reader_matches_h5py_for_indexed_batch() -> None:
     if not FIXTURE.exists():
         return

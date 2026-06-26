@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import os
-from bisect import bisect_right
-from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
 from . import _native
-from .preprocess import RawSpectraBatch, SpectraPreprocessor
+from .batch import (
+    RawSpectraBatch,
+    raw_collate,
+    raw_samples_from_batch,
+)
 from .sampler import ChunkShuffleBatchSampler, ShardedChunkShuffleBatchSampler
 from .storage import materialize_gcs
 
@@ -26,34 +28,6 @@ def _is_gcs_path(path: str | os.PathLike[str]) -> bool:
     return str(path).startswith("gs://")
 
 
-def _samples_from_batch(
-    batch: RawSpectraBatch,
-    indices: Sequence[int],
-) -> list[dict[str, Any]]:
-    return [
-        {
-            "spectra": batch.spectra[pos],
-            "precursor_mz_raw": batch.precursor_mz_raw[pos],
-            "index": int(index),
-        }
-        for pos, index in enumerate(indices)
-    ]
-
-
-def _raw_collate(samples: Any) -> dict[str, Any]:
-    if isinstance(samples, RawSpectraBatch):
-        return samples.as_dict()
-    torch = _torch()
-    return {
-        "spectra": torch.stack([sample["spectra"] for sample in samples], dim=0),
-        "precursor_mz_raw": torch.stack(
-            [sample["precursor_mz_raw"] for sample in samples],
-            dim=0,
-        ),
-        "indices": [int(sample["index"]) for sample in samples],
-    }
-
-
 def _copy_transform_config(source: "MassiveHdf5Dataset") -> dict[str, Any]:
     return {
         "sample_transform": source.sample_transform,
@@ -64,7 +38,7 @@ def _copy_transform_config(source: "MassiveHdf5Dataset") -> dict[str, Any]:
 
 
 class MassiveHdf5Dataset:
-    """Map-style PyTorch dataset backed by one HDF5 file.
+    """Map-style dataset backed by one HDF5 file.
 
     The native reader is opened lazily in each process, which makes the dataset
     safe to use with `torch.utils.data.DataLoader(num_workers > 0)`.
@@ -146,16 +120,16 @@ class MassiveHdf5Dataset:
 
     def read_raw_batch(self, indices: list[int]) -> RawSpectraBatch:
         reader = self._ensure_reader()
+        normalized = [int(index) for index in indices]
         spectra_np, precursor_np = reader.read_batch(
-            [int(index) for index in indices],
+            normalized,
             True,
             self.use_rayon,
         )
-        torch = _torch()
         batch = RawSpectraBatch(
-            spectra=torch.from_numpy(spectra_np),
-            precursor_mz_raw=torch.from_numpy(precursor_np),
-            indices=[int(index) for index in indices],
+            spectra=spectra_np,
+            precursor_mz_raw=precursor_np,
+            indices=normalized,
         )
         return batch
 
@@ -165,24 +139,24 @@ class MassiveHdf5Dataset:
             return self.batch_transform(batch)
         if self.batched_output:
             return batch
-        samples = _samples_from_batch(batch, indices)
+        samples = raw_samples_from_batch(batch, [int(index) for index in indices])
         if self.sample_transform is not None:
             samples = [self.sample_transform(sample) for sample in samples]
         return samples
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         batch = self.read_raw_batch([int(index)])
-        sample = _samples_from_batch(batch, [int(index)])[0]
+        sample = raw_samples_from_batch(batch, [int(index)])[0]
         if self.sample_transform is not None:
             sample = self.sample_transform(sample)
         return sample
 
     def raw_collate(self, samples: Any) -> dict[str, Any]:
-        return _raw_collate(samples)
+        return raw_collate(samples)
 
 
 class MassiveHdf5ShardDataset:
-    """Map-style PyTorch dataset backed by an ordered set of HDF5 shard files."""
+    """Map-style dataset backed by an ordered set of HDF5 shard files."""
 
     def __init__(
         self,
@@ -245,7 +219,7 @@ class MassiveHdf5ShardDataset:
         self.starts = starts
         self.stops = [start + int(info["length"]) for start, info in zip(starts, self.infos)]
         self.chunk_rows = min(chunk_rows) if chunk_rows else 1
-        self._readers: dict[int, Any] = {}
+        self._reader = None
 
     @classmethod
     def from_single_file(
@@ -324,22 +298,20 @@ class MassiveHdf5ShardDataset:
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        state["_readers"] = {}
+        state["_reader"] = None
         return state
 
-    def _ensure_reader(self, shard_id: int) -> Any:
-        reader = self._readers.get(shard_id)
-        if reader is None:
-            reader = _native.Hdf5SpectraReader(
-                self.paths[shard_id],
+    def _ensure_reader(self) -> Any:
+        if self._reader is None:
+            self._reader = _native.Hdf5SpectraShardReader(
+                self.paths,
                 self.spectrum_dataset,
                 self.precursor_dataset,
             )
-            self._readers[shard_id] = reader
-        return reader
+        return self._reader
 
     def close(self) -> None:
-        self._readers = {}
+        self._reader = None
 
     def __len__(self) -> int:
         return self.length
@@ -354,39 +326,17 @@ class MassiveHdf5ShardDataset:
             for start, info in zip(self.starts, self.infos)
         ]
 
-    def _locate(self, index: int) -> tuple[int, int]:
-        if not 0 <= index < self.length:
-            raise IndexError(f"index {index} out of range for length {self.length}")
-        shard_id = bisect_right(self.starts, index) - 1
-        return shard_id, index - self.starts[shard_id]
-
     def read_raw_batch(self, indices: list[int]) -> RawSpectraBatch:
-        torch = _torch()
-        groups: dict[int, list[tuple[int, int]]] = defaultdict(list)
         normalized = [int(index) for index in indices]
-        for position, index in enumerate(normalized):
-            shard_id, local_index = self._locate(index)
-            groups[shard_id].append((position, local_index))
-
-        spectra_out = torch.empty(
-            (len(normalized), self.channels, self.peaks),
-            dtype=torch.float32,
+        reader = self._ensure_reader()
+        spectra_np, precursor_np = reader.read_batch(
+            normalized,
+            True,
+            self.use_rayon,
         )
-        precursor_out = torch.empty((len(normalized),), dtype=torch.float32)
-        for shard_id, positions_and_indices in groups.items():
-            positions = [position for position, _ in positions_and_indices]
-            local_indices = [local_index for _, local_index in positions_and_indices]
-            reader = self._ensure_reader(shard_id)
-            spectra_np, precursor_np = reader.read_batch(
-                local_indices,
-                True,
-                self.use_rayon,
-            )
-            spectra_out[positions] = torch.from_numpy(spectra_np)
-            precursor_out[positions] = torch.from_numpy(precursor_np)
         return RawSpectraBatch(
-            spectra=spectra_out,
-            precursor_mz_raw=precursor_out,
+            spectra=spectra_np,
+            precursor_mz_raw=precursor_np,
             indices=normalized,
         )
 
@@ -396,20 +346,20 @@ class MassiveHdf5ShardDataset:
             return self.batch_transform(batch)
         if self.batched_output:
             return batch
-        samples = _samples_from_batch(batch, indices)
+        samples = raw_samples_from_batch(batch, [int(index) for index in indices])
         if self.sample_transform is not None:
             samples = [self.sample_transform(sample) for sample in samples]
         return samples
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         batch = self.read_raw_batch([int(index)])
-        sample = _samples_from_batch(batch, [int(index)])[0]
+        sample = raw_samples_from_batch(batch, [int(index)])[0]
         if self.sample_transform is not None:
             sample = self.sample_transform(sample)
         return sample
 
     def raw_collate(self, samples: Any) -> dict[str, Any]:
-        return _raw_collate(samples)
+        return raw_collate(samples)
 
 
 class MassiveHdf5IterableDataset:
@@ -495,7 +445,7 @@ def build_dataloader(
             rank=rank,
         )
     if collate_fn is None:
-        collate_fn = SpectraPreprocessor(num_peaks=dataset.peaks)
+        collate_fn = raw_collate
 
     kwargs: dict[str, Any] = {
         "dataset": dataset,

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "fdataloader"
 version = "0.1.0"
-description = "Rust-backed HDF5 data loading helpers for PyTorch spectra training"
+description = "Rust-backed HDF5 data loading helpers for spectra training"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",

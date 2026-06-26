@@ -124,6 +124,10 @@ def build_spectra_learning_dataloader(
         precursor_peak_exclusion_window_da=(
             data_config.precursor_peak_exclusion_window_da
         ),
+        peak_filtering=data_config.peak_filtering,
+        grouped_peak_shoulder_da=data_config.grouped_peak_shoulder_da,
+        grouped_peak_isotope_charges=data_config.grouped_peak_isotope_charges,
+        output_format="numpy",
     )
 
     loader_kwargs: dict[str, Any] = {
